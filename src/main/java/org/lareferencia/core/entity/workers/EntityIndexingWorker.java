@@ -5,6 +5,7 @@ import java.text.NumberFormat;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lareferencia.core.entity.domain.Entity;
+import org.lareferencia.core.entity.indexing.elastic.JSONElasticEntityIndexerThreadedImpl;
 import org.lareferencia.core.entity.indexing.service.EntityIndexingException;
 import org.lareferencia.core.entity.indexing.service.EntityIndexingService;
 import org.lareferencia.core.entity.indexing.service.IEntityIndexer;
@@ -71,14 +72,15 @@ public class EntityIndexingWorker extends BaseBatchWorker<Entity, EntityIndexing
                         entityPaginator = new EntityPaginator(entityRepository, runningContext.getEntityType());
                     }
                 }
+            } else if (runningContext.getProvenanceSource() != null) {
+                logger.info("Getting all entity types from provenance source: {}", runningContext.getProvenanceSource());
+                entityPaginator = new EntityPaginator(entityRepository, runningContext.getProvenanceSource());
+            } else if (runningContext.getLastUdate() != null) {
+                logger.info("Getting all entities from last update: " + runningContext.getLastUdate());
+                entityPaginator = new EntityPaginator(entityRepository, runningContext.getLastUdate());
             } else {
-                if (runningContext.getLastUdate() != null) {
-                    logger.info("Getting all entities from last update: " + runningContext.getLastUdate());
-                    entityPaginator = new EntityPaginator(entityRepository, runningContext.getLastUdate());
-                } else {
-                    logger.info("Getting all entities");
-                    entityPaginator = new EntityPaginator(entityRepository);
-                }
+                logger.info("Getting all entities");
+                entityPaginator = new EntityPaginator(entityRepository);
             }
 
             // set page size
@@ -95,6 +97,7 @@ public class EntityIndexingWorker extends BaseBatchWorker<Entity, EntityIndexing
 
         } catch (Exception e) {
             logError("Error in Entity Indexing: " + runningContext.toString() + " :: " + e.getMessage());
+            recordExecutionFailure(e);
             error();
         }
     }
@@ -118,48 +121,61 @@ public class EntityIndexingWorker extends BaseBatchWorker<Entity, EntityIndexing
     @Transactional
     public void processItem(Entity entity) {
 
-        //executorService.submit(() -> {
-            try {
-                // Delete or index depending
-                if (runningContext.getDeleteMode())
-                    indexer.delete(entity.getId().toString());
-                else {
-                    indexer.index(entity);
-                    entityMonitorService.addEntitySentToIndex(entity.getId(), entity.getEntityTypeId());
-                }
-                emptyPage = false;
-            } catch (Exception e) {
-                entityMonitorService.reportEntityIndexingError(entity.getId(), e.getMessage());
-                String msg = "Error indexing entity internal EntityTypeID: " + entity.getId() + " " + runningContext.toString() + " -- msg: " + e.getMessage();
-                e.printStackTrace();
-                logError(msg);
+        try {
+            emptyPage = false;
+            if (runningContext.getDeleteMode()) {
+                indexer.delete(entity.getId().toString());
+                return;
             }
-        //});
+            if (indexer instanceof JSONElasticEntityIndexerThreadedImpl elastic) {
+                if (!elastic.admit(entity)) return;
+            } else {
+                indexer.index(entity);
+            }
+            entityMonitorService.addEntitySentToIndex(entity.getId(), entity.getEntityTypeId());
+        } catch (Exception e) {
+            entityMonitorService.reportEntityIndexingError(entity.getId(), e.getMessage());
+            logger.error("Error indexing entity {}", entity.getId(), e);
+        }
     }
 
     @Override
     public void postPage() {
-        // Wait for all tasks to complete
-        // executorService.shutdown();
-        // try {
-        //     if (!executorService.awaitTermination(60, TimeUnit.MINUTES)) {
-        //         executorService.shutdownNow();
-        //     }
-        // } catch (InterruptedException e) {
-        //     executorService.shutdownNow();
-        // }
-
-        // Execute only if at least one entity was indexed
         if (!emptyPage) {
             try {
                 indexer.flush();
             } catch (EntityIndexingException e) {
-                logError("Error indexing page: " + this.getActualPage() + " ::" + e.getMessage());
+                logError("Error indexing page " + getActualPage() + ": " + e.getMessage());
+                if (indexer instanceof JSONElasticEntityIndexerThreadedImpl) {
+                    recordExecutionFailure(e);
+                    stop();
+                }
+            } finally {
+                if (indexer instanceof JSONElasticEntityIndexerThreadedImpl elastic && elastic.getLastPage() != null) {
+                    entityMonitorService.recordElasticPage(getActualPage(), runningContext.getProvenanceSource(), elastic.getLastPage());
+                }
             }
         }
-
         profiler.messure("Page Indexing Time (ms): ", false);
         profiler.report(logger);
+    }
+
+    /** BaseBatchWorker skips postRun on failure or cancellation. Always release the Elastic client. */
+    @Override
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.NOT_SUPPORTED)
+    public synchronized void run() {
+        try {
+            super.run();
+        } finally {
+            if (indexer instanceof JSONElasticEntityIndexerThreadedImpl elastic) {
+                try {
+                    elastic.close();
+                } catch (java.io.IOException e) {
+                    logger.error("Error closing Elastic indexer", e);
+                    if (getExecutionFailure() == null) recordExecutionFailure(e);
+                }
+            }
+        }
     }
 
     @Override
@@ -170,7 +186,7 @@ public class EntityIndexingWorker extends BaseBatchWorker<Entity, EntityIndexing
         if (indexer != null) {
             try {
                 logInfo("Closing indexer and releasing resources...");
-                if (indexer instanceof java.io.Closeable) {
+                if (indexer instanceof java.io.Closeable && !(indexer instanceof JSONElasticEntityIndexerThreadedImpl)) {
                     ((java.io.Closeable) indexer).close();
                     logInfo("Indexer closed successfully - all resources released");
                 }

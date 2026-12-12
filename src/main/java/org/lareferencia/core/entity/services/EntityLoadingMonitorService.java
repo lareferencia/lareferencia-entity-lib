@@ -1,5 +1,6 @@
 package org.lareferencia.core.entity.services;
 
+import org.lareferencia.core.entity.indexing.elastic.ElasticPageResult;
 import java.io.File;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
@@ -135,6 +136,7 @@ public class EntityLoadingMonitorService {
 
 		this.entityLoadingStats.reset();
 		this.indexingStats.reset();
+		this.elasticReport = null;
 
 	}	
 
@@ -210,7 +212,30 @@ public class EntityLoadingMonitorService {
 				+ "\n totalFailedFiles=" + totalFailedFiles;
 	}
 
-	public String indexingReport() {
-		return "\n Indexing Report  " + indexingStats;
-	}
+    /** Keep historical sent counts and expose the last page separately from confirmed writes. */
+    public record ElasticReport(int page, Integer lastCompletedPage, String provenance, long totalConfirmed,
+                                ElasticPageResult result) {}
+
+    private ElasticReport elasticReport;
+
+    public ElasticReport getElasticReport() { return elasticReport; }
+
+    public void recordElasticPage(int page, String provenance, ElasticPageResult result) {
+        Integer lastCompleted = elasticReport == null ? null : elasticReport.lastCompletedPage();
+        if (result.stopReason() == null) lastCompleted = page;
+        long confirmed = result.confirmed() + (elasticReport == null ? 0 : elasticReport.totalConfirmed());
+        elasticReport = new ElasticReport(page, lastCompleted, provenance, confirmed, result);
+        for (var issue : result.issues()) {
+            reportEntityIndexingError(issue.uuid(), issue.reason());
+        }
+    }
+
+    public String indexingReport() {
+        String summary = "\n Indexing Report  " + indexingStats;
+        if (elasticReport == null) return summary;
+        return summary + "\nElastic page " + elasticReport.page() + " (provenance="
+                + (elasticReport.provenance() == null ? "all" : elasticReport.provenance()) + "): "
+                + elasticReport.result() + "\nLast complete page in this run: " + elasticReport.lastCompletedPage()
+                + "\nTotal confirmed in this run: " + elasticReport.totalConfirmed();
+    }
 }
