@@ -79,20 +79,24 @@ public abstract class FieldOccurrenceContainer   {
 	@Getter(AccessLevel.NONE)
 	protected Multimap<String, FieldOccurrence> occurrencessByFieldName;
 
-	/**
-	 * Loads plain list of occurrences into a complex map structure
-	 */
+	/** Preload the occurrence index using the supplied field names. */
 	public void loadOcurrences(Map<Long,String> fieldNamesById) {
-		
-		if ( occurrencessByFieldName == null ) {
-			occurrencessByFieldName = ArrayListMultimap.create();
-			for (FieldOccurrence occr : occurrences) 
-				if (fieldNamesById != null) {
-					occurrencessByFieldName.put( fieldNamesById.get(occr.getFieldTypeId()), occr);
-				} else {
-					occurrencessByFieldName.put(occr.getFieldName(), occr);
-				}
+		fieldsByName(fieldNamesById);
+	}
+
+	/** Indexers can share an entity. Publish its field index only after every occurrence was read. */
+	private synchronized Multimap<String, FieldOccurrence> fieldsByName(Map<Long, String> fieldNamesById) {
+		if (occurrencessByFieldName == null) {
+			Multimap<String, FieldOccurrence> fields = ArrayListMultimap.create();
+			for (FieldOccurrence occurrence : occurrences) {
+				String name = fieldNamesById == null
+						? occurrence.getFieldName()
+						: fieldNamesById.get(occurrence.getFieldTypeId());
+				fields.put(name, occurrence);
+			}
+			occurrencessByFieldName = fields;
 		}
+		return occurrencessByFieldName;
 	}
 	
 	/**
@@ -101,7 +105,7 @@ public abstract class FieldOccurrenceContainer   {
 	 */
 	@JsonIgnore
 	public Collection<FieldOccurrence> getFieldOccurrences(String fieldName) {
-		return this.occurrencessByFieldName.get(fieldName);
+		return fieldsByName(null).get(fieldName);
 	}
 	
 	/**
@@ -111,8 +115,7 @@ public abstract class FieldOccurrenceContainer   {
 	 */
 	@JsonProperty("fields")
 	public Map<String, Collection<FieldOccurrence>> getOccurrencesAsMap() {
-		loadOcurrences(null);
-		return occurrencessByFieldName.asMap();
+		return fieldsByName(null).asMap();
 	}
 
 	/**
@@ -122,34 +125,31 @@ public abstract class FieldOccurrenceContainer   {
 	 * @return
 	 */
 	public Map<String, Collection<FieldOccurrence>> getOccurrencesAsMap(Map<Long,String> fieldNamesById) {
-		loadOcurrences(fieldNamesById);
-		return occurrencessByFieldName.asMap();
+		return fieldsByName(fieldNamesById).asMap();
 	}
 
-	public void addFieldOccurrence(FieldOccurrence occr) throws EntityRelationException {
-		
+	public synchronized void setOccurrences(Set<FieldOccurrence> occurrences) {
+		this.occurrences = occurrences;
+		occurrencessByFieldName = null;
+	}
+
+	public synchronized void addFieldOccurrence(FieldOccurrence occr) throws EntityRelationException {
 		occurrencessByFieldName = null;
 		
 		if ( occr.getContent() == null )
 			throw new EntityRelationException("FieldOccurrenceContainder::addFieldOccurrence Error: Data must not be null");
 		
-		// using set enforce this, so check is no longer needed
-		if ( !occurrences.contains(occr) ) { // add the occurrence only if is new
-			occurrencessByFieldName = null;
-		//	occr.addContainer(this);
-			this.occurrences.add(occr);
-			//dirty = true;
-		}
+		occurrences.add(occr);
 	}
 	
-	public void addFieldOccurrences(Collection<FieldOccurrence> occrs) throws EntityRelationException {
+	public synchronized void addFieldOccurrences(Collection<FieldOccurrence> occrs) throws EntityRelationException {
 		
 		for (FieldOccurrence occr : occrs) 
 			this.addFieldOccurrence(occr);
 		
 	}
 	
-	public void removeAllFieldOccurrences() {
+	public synchronized void removeAllFieldOccurrences() {
 		this.occurrences.clear(); // blank occurrences in the duplicate
 		this.occurrencessByFieldName = null; // blank the map
 	}
