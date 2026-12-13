@@ -26,14 +26,11 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import static org.lareferencia.core.entity.indexing.elastic.ElasticPageResult.Outcome.*;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Phaser;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -63,14 +60,12 @@ import org.lareferencia.core.entity.indexing.service.IEntityIndexer;
 import org.lareferencia.core.entity.services.EntityDataService;
 import org.lareferencia.core.entity.services.EntityModelCache;
 import org.lareferencia.core.entity.services.exception.EntitiyRelationXMLLoadingException;
-import org.opensearch.action.index.IndexRequest;
 import org.opensearch.client.RequestOptions;
 import org.opensearch.client.RestClient;
 import org.opensearch.client.RestClientBuilder;
 import org.opensearch.client.RestHighLevelClient;
 import org.opensearch.client.indices.CreateIndexRequest;
 import org.opensearch.client.indices.GetIndexRequest;
-import org.opensearch.common.xcontent.XContentType;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationContext;
@@ -149,7 +144,8 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
     // --- THREADING COMPONENTS ---
     private ExecutorService indexingExecutor; // For entity processing threads
 
-    private final Phaser activeIndexingPhaser = new Phaser(1); // Tracks producer tasks
+    private ElasticIndexingPage page = new ElasticIndexingPage();
+    private ElasticPageResult lastPage;
     private volatile boolean shutdown = false;
     private final Object flushLock = new Object();
 
@@ -159,7 +155,6 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
     // Variables de threading (inicializadas en initializeThreading() con valores de
     // configuración)
     private int maxConcurrentTasks;
-    private Semaphore concurrentTasksSemaphore;
 
     // Stats
     private final AtomicLong documentsProduced = new AtomicLong(0);
@@ -168,6 +163,7 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
 
     // Circuit Breaker para Elasticsearch
     private ElasticCircuitBreaker circuitBreaker;
+    private ElasticDocumentWriter writer;
 
     public JSONElasticEntityIndexerThreadedImpl() {
         // Constructor
@@ -209,6 +205,10 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
             logger.info("Elastic Indexer Config File: " + indexingConfigFilename + " processed successfully");
 
         } catch (Exception e) {
+            if (elasticClient != null) {
+                try { elasticClient.close(); }
+                catch (IOException closeFailure) { e.addSuppressed(closeFailure); }
+            }
             logger.error("Error setting Elastic Indexer Config File: " + configFilePath + ". " + e.getMessage(), e);
             throw new EntityIndexingException(
                     "Configuration failed for JSONElasticEntityIndexerThreadedImpl: " + e.getMessage());
@@ -221,31 +221,18 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
 
         this.indexingExecutor = Executors.newFixedThreadPool(indexingThreads);
 
-        // Inicializar semáforo para limitar tareas concurrentes
-        this.concurrentTasksSemaphore = new Semaphore(maxConcurrentTasks);
-
         // Inicializar Circuit Breaker para Elasticsearch con configuración
         // externalizada
         this.circuitBreaker = new ElasticCircuitBreaker(circuitBreakerMaxFailures, circuitBreakerResetTimeoutMs);
+
+        writer = new ElasticDocumentWriter(elasticClient.getLowLevelClient(), maxRetries, waitBudgetMillis(), circuitBreaker);
 
         logger.info("Threading initialized with {} indexing threads and max {} concurrent tasks.",
                 indexingThreads, maxConcurrentTasks);
     }
 
-    /**
-     * Procesa una entidad dentro de una transacción read-only.
-     * Este método encapsula TODO el ciclo de vida de procesamiento de una entidad:
-     * 1. Carga la entidad desde la BD dentro de la transacción
-     * 2. Accede a los campos lazy (automáticamente cargados por JPA)
-     * 3. Genera el documento JSON para Elasticsearch
-     * 4. Indexa el documento directamente en Elasticsearch
-     * 
-     * Todo ocurre en el mismo thread con la misma transacción, garantizando
-     * que los campos lazy se cargan correctamente sin LazyInitializationException.
-     * 
-     * @param entityId UUID de la entidad a procesar
-     */
-    private void processEntityInTransaction(UUID entityId) throws EntityIndexingException {
+    /** Load lazy fields inside the transaction and release the database connection before HTTP. */
+    private void processEntityInTransaction(UUID entityId, ElasticIndexingPage current) throws EntityIndexingException {
         logger.debug("Starting transaction for entity: {}", entityId);
 
         // Crear transacción read-only optimizada
@@ -279,8 +266,7 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
             // 1. Cargar entidad desde la BD (dentro de la transacción)
             Optional<Entity> entityOpt = entityDataService.getEntityById(entityId);
             if (entityOpt.isEmpty()) {
-                logger.warn("Entity not found: {}", entityId);
-                return;
+                throw new EntityIndexingException("Entity not found: " + entityId);
             }
 
             Entity entity = entityOpt.get();
@@ -296,8 +282,7 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
             indexName = entityIndexingConfig != null ? entityIndexingConfig.getName() : null;
 
             if (indexName == null) {
-                logger.warn("No indexing config found for entity type: {} (entity: {})", type.getName(), entityId);
-                return;
+                throw new EntityIndexingException("No target index for " + type.getName());
             }
 
             documentsProduced.incrementAndGet();
@@ -318,9 +303,7 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
         }
 
         // 3. Indexar directamente en Elasticsearch (fuera de transacción)
-        if (json != null && indexName != null) {
-            indexDocumentInElasticsearch(entityId.toString(), json, indexName);
-        }
+        if (writer.write(entityId, json, indexName, current)) documentsIndexed.incrementAndGet();
     }
 
     /**
@@ -384,122 +367,42 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
         }
     }
 
-    /**
-     * Indexa un documento directamente en Elasticsearch con retry.
-     */
-    private void indexDocumentInElasticsearch(String entityId, String json, String indexName) {
-        // Verificar si el circuit breaker está abierto
-        if (circuitBreaker.isOpen()) {
-            logger.error("[CIRCUIT BREAKER OPEN] Rejecting document {} to index '{}'. Status: {}",
-                    entityId, indexName, circuitBreaker.getStatus());
-            documentsFailedPermanently.incrementAndGet();
-            return;
-        }
-
-        boolean retry = true;
-        int retries = 0;
-        int millis = 1000;
-
-        while (retry && retries < maxRetries) {
-            try {
-                IndexRequest request = new IndexRequest(indexName)
-                        .id(entityId)
-                        .source(json, XContentType.JSON);
-
-                elasticClient.index(request, RequestOptions.DEFAULT);
-
-                // Éxito - registrar y resetear circuit breaker si estaba con fallos
-                documentsIndexed.incrementAndGet();
-                circuitBreaker.recordSuccess();
-                logger.debug("Document indexed successfully: {}", entityId);
-                return;
-
-            } catch (IOException e) {
-                retries++;
-                circuitBreaker.recordFailure();
-
-                if (retries >= maxRetries) {
-                    logger.error("Failed to index document {} after {} retries: {}",
-                            entityId, maxRetries, e.getMessage());
-                    documentsFailedPermanently.incrementAndGet();
-                    retry = false;
-                } else {
-                    logger.warn("Retry {}/{} for document {}: {}", retries, maxRetries, entityId, e.getMessage());
-                    try {
-                        Thread.sleep(millis);
-                        millis *= 2; // Exponential backoff
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        retry = false;
-                    }
-                }
-            }
-        }
+    private long waitBudgetMillis() {
+        return TimeUnit.SECONDS.toMillis(Math.max(1L, transactionTimeoutSeconds + 30L));
     }
 
     @Override
     public void prePage() throws EntityIndexingException {
+        if (lastPage != null && lastPage.stopReason() != null) throw new EntityIndexingException(lastPage.stopReason());
+        page = new ElasticIndexingPage();
+        lastPage = null;
     }
 
     @Override
     public void index(Entity entity) throws EntityIndexingException {
-        if (shutdown) {
-            throw new EntityIndexingException("Indexer is shutting down");
-        }
+        if (!admit(entity)) throw new EntityIndexingException("Elastic page stopped accepting documents");
+    }
 
-        // Solo capturar el UUID - el worker cargará la entidad completa en su propia
-        // transacción
-        final UUID entityId = entity.getId();
-        logger.debug("Queueing entity for async processing: {}", entityId);
-
+    /** The worker still counts every selected row, even after admission has stopped. */
+    public boolean admit(Entity entity) {
+        UUID id = entity.getId();
+        ElasticIndexingPage current = page;
+        if (shutdown || !current.admit(id, maxConcurrentTasks, waitBudgetMillis())) return false;
         try {
-            // Adquirir permiso del semáforo antes de encolar
-            concurrentTasksSemaphore.acquire();
-            logger.debug("Acquired semaphore permit for entity: {} (available: {})",
-                    entityId, concurrentTasksSemaphore.availablePermits());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new EntityIndexingException("Interrupted while waiting for processing slot for entity: " + entityId);
-        }
-
-        // Registrar este hilo en el phaser
-        activeIndexingPhaser.register();
-        logger.debug("Registered with phaser. Current parties: {}", activeIndexingPhaser.getRegisteredParties());
-
-        try {
-            // Enviar solo el UUID al executor - cada worker manejará todo el proceso
-            CompletableFuture.runAsync(() -> {
+            indexingExecutor.execute(() -> {
                 try {
-                    logger.debug("Worker thread starting for entity: {}", entityId);
-
-                    // El worker carga la entidad, genera JSON e indexa en Elasticsearch
-                    // Todo en UNA SOLA transacción read-only garantizando lazy loading
-                    processEntityInTransaction(entityId);
-
-                    logger.debug("Worker thread completed for entity: {}", entityId);
-
+                    if (!current.stopped()) processEntityInTransaction(id, current);
                 } catch (Exception e) {
-                    logger.error("Error in worker thread for entity {}: {}", entityId, e.getMessage(), e);
+                    current.fail(id, null, FAILED_BEFORE_SEND, e.toString());
                 } finally {
-                    // Liberar semáforo y desregistrar del phaser
-                    concurrentTasksSemaphore.release();
-                    activeIndexingPhaser.arriveAndDeregister();
-                    logger.debug("Released semaphore and deregistered from phaser for entity: {} (available: {})",
-                            entityId, concurrentTasksSemaphore.availablePermits());
+                    current.done(id);
                 }
-            }, indexingExecutor);
-
-            // El método retorna inmediatamente - el trabajo se hace en el worker thread
-            logger.debug("Entity {} queued for async processing", entityId);
-
-        } catch (Exception e) {
-            // Si hay error en el setup, liberar semáforo y desregistrar del phaser
-            concurrentTasksSemaphore.release();
-            activeIndexingPhaser.arriveAndDeregister();
-            logger.error("Error setting up async processing for entity {}: {}", entity.getId(), e.getMessage(), e);
-            throw new EntityIndexingException(
-                    "Error queueing entity for async processing: " + entity.getId() + ". " + e.getMessage());
+            });
+        } catch (RuntimeException e) {
+            current.fail(id, null, FAILED_BEFORE_SEND, e.toString());
+            return false;
         }
+        return true;
     }
 
     private JSONEntityElastic createElasticEntity(EntityIndexingConfig config, Entity entity)
@@ -623,42 +526,15 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
     }
 
     @Override
-    public void flush() {
-        synchronized (flushLock) {
-            logger.info("Starting flush operation...");
-
-            // Wait for all active indexing tasks to finish
-            logger.info("Waiting for active indexing threads to complete...");
-            int phase = activeIndexingPhaser.arrive();
-            try {
-                // Las tareas activas están acotadas por el timeout de la transacción más el envío a Elasticsearch
-                activeIndexingPhaser.awaitAdvanceInterruptibly(phase, transactionTimeoutSeconds + 30,
-                        TimeUnit.SECONDS);
-            } catch (TimeoutException e) {
-                logger.error("Timed out waiting for indexing threads to complete; some documents may be missing");
-                return;
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                logger.warn("Interrupted while waiting for indexing threads to complete");
-                return;
-            }
-
-            // Reportar estadísticas finales cuando todos los tasks terminan
-            ProcessingStats finalStats = getProcessingStats();
-            logger.info("All indexing tasks completed successfully.");
-            logger.info("Final indexing statistics - Documents produced: {}, indexed: {}, failed: {}",
-                    finalStats.getDocumentsProduced(),
-                    finalStats.getDocumentsIndexed(),
-                    finalStats.getDocumentsFailed());
-
-            if (finalStats.getDocumentsFailed() > 0) {
-                logger.warn("Some documents failed permanently during indexing. Failed count: {}",
-                        finalStats.getDocumentsFailed());
-            }
-
-            logger.info("Flush operation completed successfully.");
+    public void flush() throws EntityIndexingException {
+        if (lastPage == null) {
+            lastPage = page.finish(waitBudgetMillis());
+            documentsFailedPermanently.addAndGet(lastPage.getRejected() + lastPage.getFailedBeforeSend());
         }
+        if (lastPage.stopReason() != null) throw new EntityIndexingException(lastPage.stopReason());
     }
+
+    public ElasticPageResult getLastPage() { return lastPage; }
 
     @Override
     public void delete(String entityId) throws EntityIndexingException {
@@ -674,10 +550,11 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
     public void close() throws IOException {
         synchronized (flushLock) {
             logger.info("Shutting down JSONElasticEntityIndexerThreadedImpl...");
+            if (shutdown) return;
             shutdown = true;
 
-            // 1. Flush any remaining work
-            flush();
+            // Drain outstanding writes once. A failed page has already been reported.
+            if (lastPage == null) lastPage = page.finish(waitBudgetMillis());
 
             // 2. Shutdown indexing executor
             shutdownExecutor(indexingExecutor, "IndexingExecutor");
@@ -731,11 +608,11 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
      */
     public ProcessingStats getProcessingStats() {
         return new ProcessingStats(
-                Math.max(0, activeIndexingPhaser.getRegisteredParties() - 1),
+                page.activeCount(),
                 documentsProduced.get(),
                 documentsIndexed.get(),
                 documentsFailedPermanently.get(),
-                concurrentTasksSemaphore.availablePermits(),
+                maxConcurrentTasks - page.activeCount(),
                 maxConcurrentTasks,
                 circuitBreaker != null ? circuitBreaker.getStatus() : "NOT INITIALIZED");
     }
@@ -951,7 +828,7 @@ public class JSONElasticEntityIndexerThreadedImpl implements IEntityIndexer, Clo
      * Abre el circuito después de un número configurable de fallos consecutivos,
      * y se resetea automáticamente después de un timeout.
      */
-    private class ElasticCircuitBreaker {
+    static class ElasticCircuitBreaker {
         private final AtomicInteger consecutiveFailures = new AtomicInteger(0);
         private final int maxConsecutiveFailures;
         private volatile boolean open = false;
